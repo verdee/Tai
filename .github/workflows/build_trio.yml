@@ -210,10 +210,11 @@ jobs:
         run: |
           export DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer
           if [[ ! -x "$DEVELOPER_DIR/usr/bin/xcodebuild" ]]; then
-            echo "::error::Install Xcode 26.5 at /Applications/Xcode_26.5.app on the Mac mini runner."
-            exit 1
+            unset DEVELOPER_DIR
+            export DEVELOPER_DIR="$(xcode-select --print-path)"
           fi
           xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
           printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
       
       - name: Checkout Repo for building
