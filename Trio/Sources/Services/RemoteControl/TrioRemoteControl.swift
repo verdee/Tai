@@ -12,6 +12,8 @@ class TrioRemoteControl: Injectable {
     @Injected() internal var adjustmentManager: AdjustmentManager!
     @Injected() internal var settings: SettingsManager!
     @Injected() internal var bolusSafetyValidator: BolusSafetyValidator!
+    @Injected() internal var carbEntryMutationService: CarbEntryMutationService!
+    @Injected() internal var apsManager: APSManager!
 
     private let timeWindow: TimeInterval = 600
 
@@ -32,18 +34,21 @@ class TrioRemoteControl: Injectable {
             return
         }
 
-        guard let messenger = SecureMessenger(sharedSecret: storedSecret) else {
-            await logError("Command rejected: Failed to initialize security module. The shared secret might be invalid.")
-            return
-        }
+        let messenger = SecureMessenger(sharedSecret: storedSecret)
 
         let commandPayload: CommandPayload
-        do {
+        do throws (SecureMessengerError) {
             commandPayload = try messenger.decrypt(base64EncodedString: encryptedData)
         } catch {
-            await logError(
-                "Command rejected: Decryption failed. Mismatched shared secret or corrupted message. Error: \(error.localizedDescription)"
-            )
+            let note = switch error {
+            case .invalidMessage:
+                "Command rejected: the message is not a valid remote command."
+            case .authenticationFailed:
+                "Command rejected: shared secret does not match. Enter the same shared secret in LoopFollow and in Trio's Remote Control settings."
+            case .undecodableCommand:
+                "Command rejected: the shared secret is correct, but this version of Trio cannot read the command. Check that Trio and LoopFollow are up to date."
+            }
+            await logError(note, logMessage: "\(note) Error: \(error)")
             return
         }
 
@@ -53,21 +58,20 @@ class TrioRemoteControl: Injectable {
         if timeDifference > timeWindow {
             await logError(
                 "Command rejected: the message is too old (sent \(Int(timeDifference)) seconds ago).",
-                payload: commandPayload
+                payload: commandPayload,
+                ack: RemoteCommandAck(commandId: commandPayload.commandId, mealId: commandPayload.mealId, result: .rejected)
             )
             return
         } else if timeDifference < -timeWindow {
             await logError(
                 "Command rejected: the message has an invalid future timestamp.",
-                payload: commandPayload
+                payload: commandPayload,
+                ack: RemoteCommandAck(commandId: commandPayload.commandId, mealId: commandPayload.mealId, result: .rejected)
             )
             return
         }
 
-        debug(
-            .remoteControl,
-            "Command successfully decrypted and authenticated. Time difference: \(Int(timeDifference)) seconds."
-        )
+        debug(.remote, "Command authenticated, sent \(Int(timeDifference)) s ago")
 
         switch commandPayload.commandType {
         case .bolus:
@@ -82,6 +86,16 @@ class TrioRemoteControl: Injectable {
             await handleStartOverrideCommand(commandPayload)
         case .cancelOverride:
             await handleCancelOverrideCommand(commandPayload)
+        case .deleteMeal:
+            try await handleDeleteMealCommand(commandPayload)
+        case .editMeal:
+            try await handleEditMealCommand(commandPayload)
+        case .unknown:
+            await logError(
+                "Command rejected: unsupported command type.",
+                payload: commandPayload,
+                ack: RemoteCommandAck(commandId: commandPayload.commandId, mealId: commandPayload.mealId, result: .rejected)
+            )
         }
     }
 }

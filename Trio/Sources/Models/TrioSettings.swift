@@ -44,6 +44,7 @@ struct TrioSettings: JSON, Equatable, Encodable {
     var cgm: CGMType = .none
     var cgmPluginIdentifier: String = ""
     var uploadGlucose: Bool = true
+    var uploadCGMSensorStates: Bool = false
     var useCalendar: Bool = false
     var displayCalendarIOBandCOB: Bool = false
     var displayCalendarEmojis: Bool = false
@@ -77,6 +78,12 @@ struct TrioSettings: JSON, Equatable, Encodable {
     var maxProtein: Decimal = 250
     var confirmBolusFaster: Bool = false
     var showForecastWatch: Bool = false
+    /// The watch’s own urgent low alarm sounds through Silent Mode.
+    var useCriticalAlertsWatch: Bool = false
+    var watchComplicationCornerValue: WatchComplicationValue = WatchComplicationDefaults.cornerValue
+    var watchComplicationSecondaryValue: WatchComplicationValue = WatchComplicationDefaults.secondaryValue
+    var watchComplicationStaleMinutes: Int = WatchComplicationDefaults.staleMinutes
+    var watchComplicationColorMode: WatchComplicationColorMode = WatchComplicationDefaults.colorMode
     var overrideFactor: Decimal = 0.8
     var fattyMeals: Bool = false
     var fattyMealFactor: Decimal = 0.7
@@ -88,11 +95,13 @@ struct TrioSettings: JSON, Equatable, Encodable {
     var useLiveActivity: Bool = false
     var lockScreenView: LockScreenView = .simple
     var smartStackView: LockScreenView = .simple
+    var liveActivitySimpleFontSize: LiveActivityFontSize = .large
     var displayGlucoseForecasts: Bool = false
     var bolusShortcut: BolusShortcutLimit = .notAllowed
     var timeInRangeType: TimeInRangeType = .timeInTightRange
     var showGlucosePeaks: Bool = false
     var useChartBars: Bool = true
+    var homeStatsPanelRange: HomeStatsPanelRange = .today
     var requireAdjustmentsConfirmation: Bool = false
     var showCgmSensorStatus: Bool = true
 
@@ -112,6 +121,12 @@ struct TrioSettings: JSON, Equatable, Encodable {
     /// Controls whether watchface data transmission is enabled
     var isWatchfaceDataEnabled: Bool = false
 
+    /// Master switch for Garmin watch commands, off until the user opts in
+    var isGarminCommandControlEnabled: Bool = false
+
+    /// Allows Garmin bolus commands; only effective while `isGarminCommandControlEnabled` is on
+    var isGarminBolusCommandEnabled: Bool = false
+
     /// Computed property that groups all Garmin settings into a single struct
     var garminSettings: GarminWatchSettings {
         get {
@@ -120,7 +135,9 @@ struct TrioSettings: JSON, Equatable, Encodable {
                 datafields: garminDatafields,
                 primaryAttributeChoice: primaryAttributeChoice,
                 secondaryAttributeChoice: secondaryAttributeChoice,
-                isWatchfaceDataEnabled: isWatchfaceDataEnabled
+                isWatchfaceDataEnabled: isWatchfaceDataEnabled,
+                isCommandControlEnabled: isGarminCommandControlEnabled,
+                isBolusCommandEnabled: isGarminBolusCommandEnabled
             )
         }
         set {
@@ -129,6 +146,8 @@ struct TrioSettings: JSON, Equatable, Encodable {
             primaryAttributeChoice = newValue.primaryAttributeChoice
             secondaryAttributeChoice = newValue.secondaryAttributeChoice
             isWatchfaceDataEnabled = newValue.isWatchfaceDataEnabled
+            isGarminCommandControlEnabled = newValue.isCommandControlEnabled
+            isGarminBolusCommandEnabled = newValue.isBolusCommandEnabled
         }
     }
 }
@@ -204,6 +223,10 @@ extension TrioSettings: Decodable {
 
         if let uploadGlucose = try? container.decode(Bool.self, forKey: .uploadGlucose) {
             settings.uploadGlucose = uploadGlucose
+        }
+
+        if let uploadCGMSensorStates = try? container.decode(Bool.self, forKey: .uploadCGMSensorStates) {
+            settings.uploadCGMSensorStates = uploadCGMSensorStates
         }
 
         if let useCalendar = try? container.decode(Bool.self, forKey: .useCalendar) {
@@ -358,6 +381,26 @@ extension TrioSettings: Decodable {
             settings.showForecastWatch = showForecastWatch
         }
 
+        if let useCriticalAlertsWatch = try? container.decode(Bool.self, forKey: .useCriticalAlertsWatch) {
+            settings.useCriticalAlertsWatch = useCriticalAlertsWatch
+        }
+
+        if let value = try? container.decode(WatchComplicationValue.self, forKey: .watchComplicationCornerValue) {
+            settings.watchComplicationCornerValue = value
+        }
+
+        if let value = try? container.decode(WatchComplicationValue.self, forKey: .watchComplicationSecondaryValue) {
+            settings.watchComplicationSecondaryValue = value
+        }
+
+        if let value = try? container.decode(Int.self, forKey: .watchComplicationStaleMinutes) {
+            settings.watchComplicationStaleMinutes = WatchComplicationDefaults.clampedStaleMinutes(value)
+        }
+
+        if let value = try? container.decode(WatchComplicationColorMode.self, forKey: .watchComplicationColorMode) {
+            settings.watchComplicationColorMode = value
+        }
+
         if let displayPresets = try? container.decode(Bool.self, forKey: .displayPresets) {
             settings.displayPresets = displayPresets
         }
@@ -385,6 +428,12 @@ extension TrioSettings: Decodable {
             settings.smartStackView = smartStackView
         }
 
+        if let liveActivitySimpleFontSize = try? container
+            .decode(LiveActivityFontSize.self, forKey: .liveActivitySimpleFontSize)
+        {
+            settings.liveActivitySimpleFontSize = liveActivitySimpleFontSize
+        }
+
         if let displayGlucoseForecasts = try? container.decode(Bool.self, forKey: .displayGlucoseForecasts) {
             settings.displayGlucoseForecasts = displayGlucoseForecasts
         }
@@ -403,6 +452,10 @@ extension TrioSettings: Decodable {
 
         if let useChartBars = try? container.decode(Bool.self, forKey: .useChartBars) {
             settings.useChartBars = useChartBars
+        }
+
+        if let homeStatsPanelRange = try? container.decode(HomeStatsPanelRange.self, forKey: .homeStatsPanelRange) {
+            settings.homeStatsPanelRange = homeStatsPanelRange
         }
 
         if let requireAdjustmentsConfirmation = try? container.decode(Bool.self, forKey: .requireAdjustmentsConfirmation) {
@@ -441,6 +494,14 @@ extension TrioSettings: Decodable {
 
         if let isWatchfaceDataEnabled = try? container.decode(Bool.self, forKey: .isWatchfaceDataEnabled) {
             settings.isWatchfaceDataEnabled = isWatchfaceDataEnabled
+        }
+
+        if let isGarminCommandControlEnabled = try? container.decode(Bool.self, forKey: .isGarminCommandControlEnabled) {
+            settings.isGarminCommandControlEnabled = isGarminCommandControlEnabled
+        }
+
+        if let isGarminBolusCommandEnabled = try? container.decode(Bool.self, forKey: .isGarminBolusCommandEnabled) {
+            settings.isGarminBolusCommandEnabled = isGarminBolusCommandEnabled
         }
 
         self = settings

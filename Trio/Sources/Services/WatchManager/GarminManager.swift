@@ -27,6 +27,35 @@ protocol GarminManager {
     var devices: [IQDevice] { get }
 }
 
+// MARK: - Connect IQ Client
+
+/// The Connect IQ calls that register apps and reach them, behind a protocol so message targeting
+/// and retries can be verified without a paired watch.
+protocol GarminConnectIQClient: AnyObject {
+    func registerDevice(_ device: IQDevice, delegate: IQDeviceEventDelegate)
+    func registerApp(_ app: IQApp, delegate: IQAppMessageDelegate)
+    func appStatus(of app: IQApp, completion: @escaping (IQAppStatus?) -> Void)
+    func send(_ message: Any, to app: IQApp, completion: @escaping (IQSendMessageResult) -> Void)
+}
+
+extension ConnectIQ: GarminConnectIQClient {
+    func registerDevice(_ device: IQDevice, delegate: IQDeviceEventDelegate) {
+        register(forDeviceEvents: device, delegate: delegate)
+    }
+
+    func registerApp(_ app: IQApp, delegate: IQAppMessageDelegate) {
+        register(forAppMessages: app, delegate: delegate)
+    }
+
+    func appStatus(of app: IQApp, completion: @escaping (IQAppStatus?) -> Void) {
+        getAppStatus(app, completion: completion)
+    }
+
+    func send(_ message: Any, to app: IQApp, completion: @escaping (IQSendMessageResult) -> Void) {
+        sendMessage(message, to: app, progress: { _, _ in }, completion: completion)
+    }
+}
+
 // MARK: - BaseGarminManager
 
 /// Concrete implementation of `GarminManager` that handles:
@@ -60,6 +89,12 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
     @Injected() private var iobService: IOBService!
     @Injected() private var trioAlertManager: TrioAlertManager!
 
+    /// Validates and executes watch commands; shared so its request-ID cache sees every request.
+    @Injected() private var watchCommandProcessor: WatchCommandProcessor!
+
+    /// Revoked by `BaseSettingsManager` itself; read here only to refresh the watch after a revocation.
+    @Injected() private var watchCommandAuthorization: WatchCommandAuthorization!
+
     /// Persists the user's device list between app launches.
     @Persisted(key: "BaseGarminManager.persistedDevices") private var persistedDevices: [GarminDevice] = []
 
@@ -68,6 +103,12 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
 
     /// Garmin ConnectIQ shared instance for watch interactions.
     private let connectIQ = ConnectIQ.sharedInstance()
+
+    /// Registers and messages watch apps; the shared `connectIQ` unless a test injects a spy.
+    private let connectIQClient: GarminConnectIQClient?
+
+    /// Wait before the single resend of a failed message.
+    private let sendRetryDelay: TimeInterval
 
     /// Keeps references to watch apps (both watchface & data field) for each registered device.
     private var watchApps: [IQApp] = []
@@ -80,6 +121,9 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
 
     /// Subject for debouncing watch state updates
     private let watchStateSubject = PassthroughSubject<Data, Never>()
+
+    /// Publishes the trigger name of every watch state refresh that is started.
+    let stateRefreshTriggers = PassthroughSubject<String, Never>()
 
     /// Current glucose units, either mg/dL or mmol/L, read from user settings.
     private var units: GlucoseUnits = .mgdL
@@ -109,7 +153,7 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
     /// - Parameter message: The debug message to log.
     private func debugGarmin(_ message: String) {
         guard debugGarminEnabled else { return }
-        debug(.watchManager, message)
+        debug(.watch, message)
     }
 
     // MARK: - Device Ready State (SDK 1.8+)
@@ -144,6 +188,13 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
 
     /// Track previous Garmin settings to detect what specifically changed
     private var previousGarminSettings = GarminWatchSettings()
+
+    /// Max carbs at the last settings notification; the complication caps its carbs picker with it.
+    private var previousMaxCarbs: Decimal = 0
+
+    /// Revocation epoch at the last settings notification; a newer one means a command setting was
+    /// switched off since, even if the notification's settings show it back on.
+    private var lastSeenCommandRevocation: UInt64 = 0
 
     /// Pending settings update task - waits for user to finish making changes
     private var pendingSettingsUpdate: DispatchWorkItem?
@@ -184,9 +235,20 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
 
     /// Creates a new `BaseGarminManager`, injecting required services, restoring any persisted devices,
     /// and setting up watchers for data changes (e.g., glucose updates).
-    /// - Parameter resolver: Swinject resolver for injecting dependencies like the Router.
-    init(resolver: Resolver) {
+    /// - Parameters:
+    ///   - resolver: Swinject resolver for injecting dependencies like the Router.
+    ///   - connectIQClient: Replaces the Connect IQ SDK for registration and sending.
+    ///   - presetChanges: Replaces the Core Data preset change signal.
+    ///   - sendRetryDelay: Wait before resending a failed message.
+    init(
+        resolver: Resolver,
+        connectIQClient: GarminConnectIQClient? = nil,
+        presetChanges: AnyPublisher<Void, Never>? = nil,
+        sendRetryDelay: TimeInterval = 2
+    ) {
         router = resolver.resolve(Router.self)!
+        self.connectIQClient = connectIQClient ?? ConnectIQ.sharedInstance()
+        self.sendRetryDelay = sendRetryDelay
         super.init()
         injectServices(resolver)
 
@@ -200,14 +262,17 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
         units = settingsManager.settings.units
         glucoseColorScheme = settingsManager.settings.glucoseColorScheme
         previousGarminSettings = settingsManager.settings.garminSettings
+        previousMaxCarbs = settingsManager.settings.maxCarbs
+        lastSeenCommandRevocation = watchCommandAuthorization.current
 
         broadcaster.register(SettingsObserver.self, observer: self)
         // Glucose targets are not part of TrioSettings, so editing the target profile
         // notifies this observer rather than firing settingsDidChange.
         broadcaster.register(BGTargetsObserver.self, observer: self)
 
+        // Upload flags change nothing the watchface shows.
         coreDataPublisher =
-            CoreDataStack.shared.entityChangePublisher
+            CoreDataStack.shared.contentChangePublisher
                 .receive(on: queue)
                 .share()
                 .eraseToAnyPublisher()
@@ -231,7 +296,7 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
             }
             .store(in: &subscriptions)
 
-        registerHandlers()
+        registerHandlers(presetChanges: presetChanges)
     }
 
     // MARK: - Settings Helpers
@@ -302,7 +367,21 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
 
     /// Sets up handlers for OrefDetermination and GlucoseStored entity changes in CoreData.
     /// When these change, we re-compute the Garmin watch state and send updates to the watch.
-    private func registerHandlers() {
+    private func registerHandlers(presetChanges: AnyPublisher<Void, Never>?) {
+        // edits and activations both land in these entities, and both change the watch's preset list
+        let storedPresetChanges = coreDataPublisher.map { publisher in
+            publisher.filteredByEntityName("OverrideStored")
+                .merge(with: publisher.filteredByEntityName("TempTargetStored"))
+                .map { _ in () }
+                .eraseToAnyPublisher()
+        }
+        (presetChanges ?? storedPresetChanges)?
+            .debounce(for: .seconds(1), scheduler: DispatchQueue.main)
+            .sink { [weak self] in
+                self?.pushPresetsToComplications(triggeredBy: "PresetStorage")
+            }
+            .store(in: &subscriptions)
+
         // OrefDetermination changes - debounce at CoreData level
         coreDataPublisher?
             .filteredByEntityName("OrefDetermination")
@@ -341,8 +420,8 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
                 do {
                     if self.debugWatchState {
                         debug(
-                            .watchManager,
-                            "Garmin: Glucose fallback timer fired (no determination in \(Int(self.glucoseFallbackDelay))s)"
+                            .watch,
+                            "Garmin glucose fallback fired, no determination within \(Int(self.glucoseFallbackDelay)) s"
                         )
                     }
 
@@ -350,7 +429,7 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
                     let watchStateData = try JSONEncoder().encode(watchState)
                     self.watchStateSubject.send(watchStateData)
                 } catch {
-                    debug(.watchManager, "Garmin: Error in glucose fallback: \(error)")
+                    warning(.watch, "Garmin glucose fallback update failed", error: error)
                 }
             }
         }
@@ -359,7 +438,7 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
         timerQueue.asyncAfter(deadline: .now() + glucoseFallbackDelay, execute: fallback)
 
         if debugWatchState {
-            debug(.watchManager, "Garmin: Glucose received - waiting \(Int(glucoseFallbackDelay))s for determination")
+            debug(.watch, "Garmin update waiting up to \(Int(glucoseFallbackDelay)) s for determination after new glucose")
         }
     }
 
@@ -379,17 +458,14 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
             Task {
                 do {
                     if self.debugWatchState {
-                        debug(
-                            .watchManager,
-                            "Garmin: IOB fallback timer fired (no determination in \(Int(self.glucoseFallbackDelay))s)"
-                        )
+                        debug(.watch, "Garmin IOB fallback fired, no determination within \(Int(self.glucoseFallbackDelay)) s")
                     }
 
                     let watchState = try await self.setupGarminWatchState(triggeredBy: "IOB")
                     let watchStateData = try JSONEncoder().encode(watchState)
                     self.watchStateSubject.send(watchStateData)
                 } catch {
-                    debug(.watchManager, "Garmin: Error in IOB fallback: \(error)")
+                    warning(.watch, "Garmin IOB fallback update failed", error: error)
                 }
             }
         }
@@ -398,7 +474,7 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
         timerQueue.asyncAfter(deadline: .now() + glucoseFallbackDelay, execute: fallback)
 
         if debugWatchState {
-            debug(.watchManager, "Garmin: IOB received - waiting \(Int(glucoseFallbackDelay))s for determination")
+            debug(.watch, "Garmin update waiting up to \(Int(glucoseFallbackDelay)) s for determination after IOB change")
         }
     }
 
@@ -406,6 +482,7 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
     /// If triggered by Determination, cancels pending glucose fallback timer
     private func triggerWatchStateUpdate(triggeredBy trigger: String) {
         guard !devices.isEmpty else { return }
+        stateRefreshTriggers.send(trigger)
 
         // If determination arrived, cancel the glucose fallback timer
         // Determination includes both fresh glucose and loop data
@@ -415,7 +492,7 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
                 self.pendingGlucoseFallback?.cancel()
                 self.pendingGlucoseFallback = nil
                 if self.debugWatchState {
-                    debug(.watchManager, "Garmin: Determination arrived - cancelled glucose fallback timer")
+                    debug(.watch, "Garmin fallback cancelled, determination arrived")
                 }
             }
         }
@@ -426,7 +503,7 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
                 let watchStateData = try JSONEncoder().encode(watchState)
                 watchStateSubject.send(watchStateData)
             } catch {
-                debug(.watchManager, "Garmin: Error preparing watch state (\(trigger)): \(error)")
+                warning(.watch, "Preparing Garmin watch state failed, trigger \(trigger)", error: error)
             }
         }
     }
@@ -445,7 +522,7 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
         // If timer already scheduled, just log and return - data will be fresh when timer fires
         if pendingSettingsUpdate != nil {
             if debugWatchState {
-                debug(.watchManager, "Garmin: Settings throttle timer running, waiting for more changes")
+                debug(.watch, "Garmin settings update already scheduled")
             }
             return
         }
@@ -455,7 +532,7 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
             guard let self = self else { return }
 
             if self.debugWatchState {
-                debug(.watchManager, "Garmin: Settings throttle timer fired - sending update")
+                debug(.watch, "Sending throttled Garmin settings update")
             }
 
             Task {
@@ -464,7 +541,7 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
                     let watchStateData = try JSONEncoder().encode(watchState)
                     self.watchStateSubject.send(watchStateData)
                 } catch {
-                    debug(.watchManager, "Garmin: Error preparing settings watch state: \(error)")
+                    warning(.watch, "Preparing Garmin settings update failed", error: error)
                 }
             }
 
@@ -477,7 +554,7 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
         timerQueue.asyncAfter(deadline: .now() + settingsThrottleDuration, execute: throttledTask)
 
         if debugWatchState {
-            debug(.watchManager, "Garmin: Settings throttle timer started (\(Int(settingsThrottleDuration))s)")
+            debug(.watch, "Garmin settings update scheduled in \(Int(settingsThrottleDuration)) s")
         }
     }
 
@@ -573,7 +650,7 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
         }
 
         if debugWatchState {
-            debug(.watchManager, "Garmin: Preparing watch state [Trigger: \(triggeredBy)]")
+            debug(.watch, "Preparing Garmin watch state, trigger \(triggeredBy)")
         }
 
         // Fetch glucose - SwissAlpine needs 24, Trio needs 2 (for delta calculation)
@@ -734,7 +811,7 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
             let currentHash = watchStates.hashValue
             if currentHash == previousHash {
                 if shouldDebug {
-                    debug(.watchManager, "Garmin: Skipping - data unchanged")
+                    debug(.watch, "Garmin watch state unchanged")
                 }
                 return previousWatchState ?? watchStates
             }
@@ -746,8 +823,8 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
                 let sensRatioFormatted = String(format: "%.2f", watchStates.first?.sensRatio ?? 0)
                 let targetFormatted = watchStates.first?.targetGlucose.map { "\($0)" } ?? "none"
                 debug(
-                    .watchManager,
-                    "Garmin: Prepared \(watchStates.count) entries - sgv: \(watchStates.first?.sgv ?? 0), iob: \(iobFormatted), cob: \(cobFormatted), tbr: \(tbrFormatted), eventualBG: \(watchStates.first?.eventualBG ?? 0), sensRatio: \(sensRatioFormatted), colorScheme: \(watchStates.first?.glucoseColorScheme ?? "none"), target: \(targetFormatted)"
+                    .watch,
+                    "Garmin watch state prepared: \(watchStates.count) entries, BG \(watchStates.first?.sgv ?? 0), IOB \(iobFormatted) U, COB \(cobFormatted) g, temp basal \(tbrFormatted) U/h, eventual BG \(watchStates.first?.eventualBG ?? 0), sensitivity ratio \(sensRatioFormatted), color scheme \(watchStates.first?.glucoseColorScheme ?? "none"), target \(targetFormatted)"
                 )
             }
 
@@ -790,18 +867,18 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
         // for app messages doesn't affect the underlying BLE connection state.
 
         for device in devices {
-            connectIQ?.register(forDeviceEvents: device, delegate: self)
+            connectIQClient?.registerDevice(device, delegate: self)
 
             // Register watchface if enabled
             if isWatchfaceDataEnabled,
                let watchfaceUUID = currentWatchface.watchfaceUUID,
                let watchfaceApp = IQApp(uuid: watchfaceUUID, store: UUID(), device: device)
             {
-                debugGarmin("Garmin: Registered \(appDetailedName(for: watchfaceUUID))")
+                debugGarmin("Registered Garmin \(appDetailedName(for: watchfaceUUID))")
                 watchApps.append(watchfaceApp)
-                connectIQ?.register(forAppMessages: watchfaceApp, delegate: self)
+                connectIQClient?.registerApp(watchfaceApp, delegate: self)
             } else if !isWatchfaceDataEnabled {
-                debugGarmin("Garmin: Watchface data disabled - skipping watchface registration")
+                debugGarmin("Garmin watchface data disabled, watchface not registered")
             }
 
             // Always register every configured datafield - all of them receive the same payload
@@ -810,9 +887,9 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
                       let datafieldApp = IQApp(uuid: datafieldUUID, store: UUID(), device: device)
                 else { continue }
 
-                debugGarmin("Garmin: Registered \(appDetailedName(for: datafieldUUID))")
+                debugGarmin("Registered Garmin \(appDetailedName(for: datafieldUUID))")
                 watchApps.append(datafieldApp)
-                connectIQ?.register(forAppMessages: datafieldApp, delegate: self)
+                connectIQClient?.registerApp(datafieldApp, delegate: self)
             }
         }
     }
@@ -913,35 +990,35 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
 
         if currentHash == lastSentDataHash {
             if debugWatchState {
-                debug(.watchManager, "Garmin: Skipping broadcast - data unchanged")
+                debug(.watch, "Garmin broadcast skipped, data unchanged")
             }
             return
         }
 
         guard let jsonObject = try? JSONSerialization.jsonObject(with: data, options: []) else {
-            debug(.watchManager, "Garmin: Invalid JSON for watch-state data")
+            warning(.watch, "Garmin watch state is not valid JSON")
             return
         }
 
         watchApps.forEach { app in
             guard let appUUID = app.uuid else {
-                debug(.watchManager, "Garmin: Skipping app with undefined UUID")
+                debug(.watch, "Skipped Garmin app without UUID")
                 return
             }
             let appName = self.appDisplayName(for: appUUID)
 
             // Check if device is ready (SDK 1.8+ requirement)
             guard let device = app.device, readyDevices.contains(device.uuid) else {
-                debugGarmin("Garmin: Skipping \(appName) - device not ready")
+                debugGarmin("Skipped Garmin \(appName), device not ready")
                 return
             }
 
-            connectIQ?.getAppStatus(app) { [weak self] status in
+            connectIQClient?.appStatus(of: app) { [weak self] status in
                 guard status?.isInstalled == true else {
-                    debug(.watchManager, "Garmin: App not installed: \(appName)")
+                    debug(.watch, "Garmin \(appName) not installed")
                     return
                 }
-                self?.debugGarmin("Garmin: Sending to \(appName)")
+                self?.debugGarmin("Sending to Garmin \(appName)")
                 self?.sendMessage(jsonObject as Any, to: app, appName: appName)
             }
         }
@@ -991,22 +1068,22 @@ final class BaseGarminManager: NSObject, GarminManager, Injectable {
     ///   - appName: The display name of the app for logging.
     ///   - isRetry: Whether this is a retry attempt (to prevent infinite retries).
     private func sendMessage(_ msg: Any, to app: IQApp, appName: String, isRetry: Bool = false) {
-        connectIQ?.sendMessage(
+        connectIQClient?.send(
             msg,
             to: app,
-            progress: { _, _ in },
             completion: { [weak self] result in
                 switch result {
                 case .success:
-                    debug(.watchManager, "Garmin: Successfully sent to \(appName)")
+                    debug(.watch, "Sent to Garmin \(appName)")
                 default:
                     if isRetry {
-                        debug(.watchManager, "Garmin: FAILED to send to \(appName) (retry also failed)")
+                        error(.watch, "Sending to Garmin \(appName) failed after retry")
                     } else {
-                        debug(.watchManager, "Garmin: FAILED to send to \(appName) - will retry in 2s")
+                        let retryDelay = self?.sendRetryDelay ?? 2
+                        warning(.watch, "Sending to Garmin \(appName) failed, retrying in \(retryDelay) s")
                         // Retry after delay - SDK may need time after re-registration
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
-                            self?.debugGarmin("Garmin: Retrying send to \(appName)")
+                        DispatchQueue.main.asyncAfter(deadline: .now() + retryDelay) {
+                            self?.debugGarmin("Retrying send to Garmin \(appName)")
                             self?.sendMessage(msg, to: app, appName: appName, isRetry: true)
                         }
                     }
@@ -1024,7 +1101,7 @@ extension BaseGarminManager: IQUIOverrideDelegate, IQDeviceEventDelegate, IQAppM
     /// Called if the Garmin Connect Mobile app is not installed or otherwise not available.
     /// Typically, you would show an alert or prompt the user to install the app from the store.
     func needsToInstallConnectMobile() {
-        debug(.apsManager, "Garmin is not available")
+        warning(.watch, "Garmin Connect app not available")
         let content = Alert.Content(
             title: String(localized: "Garmin is not available"),
             body: String(
@@ -1059,21 +1136,21 @@ extension BaseGarminManager: IQUIOverrideDelegate, IQDeviceEventDelegate, IQAppM
         // Always log connection state changes - critical for diagnosing SDK issues
         switch status {
         case .invalidDevice:
-            debug(.watchManager, "Garmin: Device status -> invalidDevice")
+            warning(.watch, "Garmin device invalid")
             readyDevices.remove(device.uuid)
         case .bluetoothNotReady:
-            debug(.watchManager, "Garmin: Device status -> bluetoothNotReady")
+            info(.watch, "Garmin device unavailable, Bluetooth not ready")
             readyDevices.remove(device.uuid)
         case .notFound:
-            debug(.watchManager, "Garmin: Device status -> notFound")
+            info(.watch, "Garmin device not found")
             readyDevices.remove(device.uuid)
         case .notConnected:
-            debug(.watchManager, "Garmin: Device status -> notConnected")
+            info(.watch, "Garmin device disconnected")
             readyDevices.remove(device.uuid)
         case .connected:
-            debug(.watchManager, "Garmin: Device status -> connected (waiting for characteristics)")
+            debug(.watch, "Garmin device connected, waiting for characteristics")
         @unknown default:
-            debug(.watchManager, "Garmin: Device status -> unknown(\(status.rawValue))")
+            debug(.watch, "Garmin device status unknown (\(status.rawValue))")
         }
     }
 
@@ -1081,7 +1158,7 @@ extension BaseGarminManager: IQUIOverrideDelegate, IQDeviceEventDelegate, IQAppM
     /// This is required in SDK 1.8+ - sending before this callback may fail.
     /// - Parameter device: The device whose characteristics have been discovered.
     func deviceCharacteristicsDiscovered(_ device: IQDevice) {
-        debug(.watchManager, "Garmin: Device characteristics discovered - ready for communication")
+        info(.watch, "Garmin device connected and ready")
         readyDevices.insert(device.uuid)
 
         // Trigger a data send now that device is ready
@@ -1091,28 +1168,73 @@ extension BaseGarminManager: IQUIOverrideDelegate, IQDeviceEventDelegate, IQAppM
 
     // MARK: - IQAppMessageDelegate
 
-    /// Called when a message arrives from a Garmin watch app (watchface or data field).
-    /// If the watch requests a "status" update, we call `setupGarminWatchState()` asynchronously
-    /// and re-send the watch state data.
+    /// Called when a message arrives from a Garmin watch app (watchface, datafield or complication app).
+    /// Status requests refresh the broadcast state; preset requests and commands are answered only
+    /// to the requesting app.
     /// - Parameters:
     ///   - message: The message content from the watch app.
     ///   - app: The watch app sending the message.
     func receivedMessage(_ message: Any, from app: IQApp) {
         guard let appUUID = app.uuid else {
-            debug(.watchManager, "Garmin: Received message from app with undefined UUID - ignoring")
+            debug(.watch, "Ignored message from Garmin app without UUID")
             return
         }
         let appName = appDisplayName(for: appUUID)
-        debugGarmin("Garmin: Received message '\(message)' from \(appName)")
+        let isRegistered = watchApps.contains { $0.uuid == appUUID && $0.device?.uuid == app.device?.uuid }
+        let router = GarminCommandRouter(processor: watchCommandProcessor)
+        debugGarmin("Message received from Garmin \(appName)")
 
-        // If watch requests status update, send current data via unified path
-        guard let statusString = message as? String, statusString == "status" else {
-            return
+        Task {
+            let outcome = await router.route(message, from: appUUID, isRegistered: isRegistered, appName: appName)
+
+            if let reply = outcome.reply {
+                DispatchQueue.main.async { [weak self] in
+                    self?.sendTargetedResponse(reply, to: app, appName: appName)
+                }
+            }
+            // debounced path, so a request coinciding with a determination still sends once
+            if let trigger = outcome.refreshTrigger {
+                triggerWatchStateUpdate(triggeredBy: trigger)
+            }
+            if outcome.pushesPresets {
+                DispatchQueue.main.async { [weak self] in
+                    self?.pushPresetsToComplications(triggeredBy: "WatchCommand")
+                }
+            }
         }
+    }
 
-        // Use triggerWatchStateUpdate for consistent deduplication and debouncing
-        // This prevents double sends when watchface request coincides with determination
-        triggerWatchStateUpdate(triggeredBy: "WatchRequest")
+    /// Sends the preset list to every registered Complication app on every device, targeted like an
+    /// ack so it never touches the state broadcast or its content hash. Call on the main queue.
+    private func pushPresetsToComplications(triggeredBy trigger: String) {
+        let complicationUUID = GarminWatchface.complication.watchfaceUUID
+        let targets = watchApps.filter { $0.uuid != nil && $0.uuid == complicationUUID }
+        guard !targets.isEmpty else { return }
+
+        Task {
+            do {
+                let response = try await GarminCommandEnvelope.presetsResponse(watchCommandProcessor.presets())
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    for app in targets {
+                        self.sendTargetedResponse(response, to: app, appName: self.appDisplayName(for: app.uuid))
+                    }
+                }
+            } catch {
+                warning(
+                    .watch,
+                    "Garmin presets for \(trigger) push could not be loaded (\(WatchCommandErrorCategory.name(for: error)))"
+                )
+            }
+        }
+    }
+
+    /// Answers one app directly. Never routed through `broadcastWatchStateData`, whose content hash
+    /// would otherwise suppress the next state update or leak command data to other apps.
+    private func sendTargetedResponse(_ response: [String: Any], to app: IQApp, appName: String) {
+        let kind = response[WatchMessageKeys.request] as? String ?? "response"
+        debugGarmin("Sending \(kind) to Garmin \(appName)")
+        sendMessage(response, to: app, appName: appName)
     }
 }
 
@@ -1135,6 +1257,14 @@ extension BaseGarminManager: SettingsObserver {
         let displayAttributesChanged = currentGarminSettings.primaryAttributeChoice != previousGarminSettings
             .primaryAttributeChoice ||
             currentGarminSettings.secondaryAttributeChoice != previousGarminSettings.secondaryAttributeChoice
+        let commandRevocation = watchCommandAuthorization.current
+        let commandSettingsChanged = currentGarminSettings.isCommandControlEnabled != previousGarminSettings
+            .isCommandControlEnabled ||
+            currentGarminSettings.isBolusCommandEnabled != previousGarminSettings.isBolusCommandEnabled ||
+            commandRevocation != lastSeenCommandRevocation
+        lastSeenCommandRevocation = commandRevocation
+        let maxCarbsChanged = settingsManager.settings.maxCarbs != previousMaxCarbs
+        previousMaxCarbs = settingsManager.settings.maxCarbs
 
         // Update stored values
         units = currentUnits
@@ -1142,7 +1272,7 @@ extension BaseGarminManager: SettingsObserver {
 
         // Re-register devices only if watchface/datafield configuration changed
         if watchfaceChanged || datafieldChanged || watchfaceDataEnabledChanged {
-            debugGarmin("Garmin: Watchface/datafield config changed - re-registering devices")
+            debugGarmin("Garmin watchface or data field changed, re-registering devices")
             if !devices.isEmpty {
                 registerDevices(devices)
             }
@@ -1156,15 +1286,23 @@ extension BaseGarminManager: SettingsObserver {
         if watchfaceDataJustEnabled {
             // Send immediately when watchface data is enabled - user wants to see data now
             if debugWatchState {
-                debug(.watchManager, "Garmin: Watchface data enabled - sending update immediately")
+                debug(.watch, "Garmin watchface data enabled, sending update")
             }
             triggerWatchStateUpdate(triggeredBy: "Settings")
+        } else if commandSettingsChanged {
+            triggerWatchStateUpdate(triggeredBy: "CommandSettings")
         } else if unitsChanged || displayAttributesChanged || colorSchemeChanged {
             // Throttle other settings changes in case user makes multiple changes
             if debugWatchState {
-                debug(.watchManager, "Garmin: Settings changed - scheduling throttled update")
+                debug(.watch, "Garmin display settings changed, scheduling update")
             }
             sendSettingsUpdateThrottled()
+        }
+
+        // the complication builds its menu and pickers from these, so it gets them without asking;
+        // max bolus and bolus increment live outside TrioSettings and reach it on the next app open
+        if commandSettingsChanged || maxCarbsChanged {
+            pushPresetsToComplications(triggeredBy: "CommandSettings")
         }
 
         // Store current Garmin settings for next comparison
@@ -1177,7 +1315,7 @@ extension BaseGarminManager: BGTargetsObserver {
     /// - Parameter _: The updated targets, re-read from storage during preparation.
     func bgTargetsDidChange(_: BGTargets) {
         if debugWatchState {
-            debug(.watchManager, "Garmin: Glucose targets changed - scheduling throttled update")
+            debug(.watch, "Glucose targets changed, scheduling Garmin update")
         }
         sendSettingsUpdateThrottled()
     }

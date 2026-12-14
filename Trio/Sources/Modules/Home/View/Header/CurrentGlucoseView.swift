@@ -28,21 +28,6 @@ struct CurrentGlucoseView: View {
 
     @Environment(\.colorScheme) var colorScheme
 
-    private var deltaFormatter: NumberFormatter {
-        let formatter = NumberFormatter()
-        formatter.numberStyle = .decimal
-        if units == .mmolL {
-            formatter.maximumFractionDigits = 1
-            formatter.minimumFractionDigits = 1
-            formatter.roundingMode = .halfUp
-        } else {
-            formatter.maximumFractionDigits = 0
-        }
-        formatter.positivePrefix = "  +"
-        formatter.negativePrefix = "  -"
-        return formatter
-    }
-
     var body: some View {
         let triangleColor = Color(red: 0.262745098, green: 0.7333333333, blue: 0.9137254902)
 
@@ -177,14 +162,9 @@ struct CurrentGlucoseView: View {
             return "--"
         }
 
-        var lastGlucose = Decimal(glucose.last?.glucose ?? 0)
-        var secondLastGlucose = Decimal(glucose.first?.glucose ?? 0)
-        if units == .mmolL {
-            lastGlucose = lastGlucose.asMmolL
-            secondLastGlucose = secondLastGlucose.asMmolL
-        }
-        let delta = lastGlucose - secondLastGlucose
-        return deltaFormatter.string(from: delta as NSNumber) ?? "--"
+        let lastGlucose = Decimal(glucose.last?.glucose ?? 0)
+        let secondLastGlucose = Decimal(glucose.first?.glucose ?? 0)
+        return (lastGlucose - secondLastGlucose).formattedDelta(for: units)
     }
 
     /// Spoken trend from the CGM direction arrow (which is otherwise image-only).
@@ -226,19 +206,19 @@ struct CurrentGlucoseView: View {
     /// One combined VoiceOver description for the bobble, e.g.
     /// "Glucose 79 mg/dL, in range, falling, delta -2, 1 minute ago".
     private var bobbleAccessibilityLabel: String {
-        guard let glucoseValue = glucose.last?.glucose, isReadingFresh else {
+        guard let glucoseValue = glucose.last?.glucose, let date = glucose.last?.date, isReadingFresh else {
             return String(localized: "Glucose unavailable", comment: "Accessibility: no fresh glucose")
         }
         let valueString = glucoseValue == 400
             ? String(localized: "high", comment: "Accessibility: glucose is at the top of the scale")
-            : (units == .mgdL ? Decimal(glucoseValue).description : Decimal(glucoseValue).formattedAsMmolL)
+            : Decimal(glucoseValue).formatted(for: units)
         var parts = [String(localized: "Glucose", comment: "Accessibility: glucose label") + " \(valueString) \(units.rawValue)"]
         parts.append(rangeDescription(for: glucoseValue))
         if let trend = trendDescription { parts.append(trend) }
         if delta != "--" {
             parts.append(String(localized: "delta", comment: "Accessibility: glucose delta") + " \(delta)")
         }
-        parts.append(TimeAgoFormatter.minutesAgoAccessible(from: glucose.last?.date))
+        parts.append(date.formattedSpokenTimeAgo())
         // Fold in the sensor-lifecycle tag (warmup countdown, "expired", "stabilizing") so
         // it is spoken; the icon overlay is a child that the ignore above would otherwise drop.
         if let tag = sensorLifecycleAccessibilityText, !trendCollidesWithTag, !tag.isEmpty {
@@ -250,9 +230,7 @@ struct CurrentGlucoseView: View {
     @ViewBuilder private func bobbleContent() -> some View {
         HStack {
             if let glucoseValue = glucose.last?.glucose, isReadingFresh {
-                let displayGlucose = units == .mgdL
-                    ? Decimal(glucoseValue).description
-                    : Decimal(glucoseValue).formattedAsMmolL
+                let displayGlucose = Decimal(glucoseValue).formatted(for: units)
                 Text(glucoseValue == 400 ? "HIGH" : displayGlucose)
                     .font(.system(size: 40, weight: .bold, design: .rounded))
                     .foregroundStyle(glucoseColor(for: glucoseValue))
@@ -262,11 +240,10 @@ struct CurrentGlucoseView: View {
                     .foregroundStyle(.secondary)
             }
         }
-        if isReadingFresh {
+        if let date = glucose.last?.date, isReadingFresh {
             HStack {
-                let minutesAgoString = TimeAgoFormatter.minutesAgo(from: glucose.last?.date)
                 Group {
-                    Text(minutesAgoString)
+                    Text(date.formattedTimeAgo())
                     Text(delta)
                 }
                 .font(.callout).fontWeight(.bold)
@@ -312,6 +289,14 @@ struct CurrentGlucoseView: View {
         // collapse to spaces so the compact label reads cleanly.
         let oneLine = status.localizedMessage.replacingOccurrences(of: "\n", with: " ")
         return (status.imageName, oneLine, color)
+    }
+
+    /// A status the user has to act on — sensor issue, signal loss, failure.
+    /// Not gated by sensor age: it is the reason the readings stopped making
+    /// sense, whether the sensor is on day two or day ten.
+    private var statusDemandsAttention: Bool {
+        guard let status = cgmStatus else { return false }
+        return status.status != .normal
     }
 
     /// Arc shown for warmup, the last 48 h of a time-based sensor (incl.
@@ -361,6 +346,11 @@ struct CurrentGlucoseView: View {
             default: return .loopGreen
             }
         }
+        // A warning or critical status shows whatever the sensor's age; only
+        // the normal tier stays gated to the arc's 48h window.
+        if statusDemandsAttention, let status = cgmStatus {
+            return status.status == .critical ? .loopRed : .orange
+        }
         if let expiresAt = cgmSensorExpiresAt {
             let hoursRemaining = expiresAt.timeIntervalSinceNow / 3600
             switch hoursRemaining {
@@ -387,6 +377,7 @@ struct CurrentGlucoseView: View {
             }
         }
         if isStabilizing { return "hourglass.bottomhalf.filled" }
+        if statusDemandsAttention { return "hourglass" }
         guard shouldShowArc else { return nil }
         if let expiresAt = cgmSensorExpiresAt {
             let hoursRemaining = expiresAt.timeIntervalSinceNow / 3600
@@ -409,14 +400,17 @@ struct CurrentGlucoseView: View {
             guard let endsAt = cgmWarmupEndsAt else {
                 return String(localized: "warming up", comment: "Accessibility: sensor lifecycle tag")
             }
-            return SensorRemainingTimeFormatter.format(until: endsAt)
+            return Duration.seconds(endsAt.timeIntervalSinceNow).formattedSpokenTimeSpan(.largestTwoUnits)
         }
         if isStabilizing {
             return String(localized: "stabilizing", comment: "Accessibility: sensor lifecycle tag")
         }
+        if statusDemandsAttention, let status = cgmStatus {
+            return status.localizedMessage.replacingOccurrences(of: "\n", with: " ")
+        }
         guard shouldShowArc else { return nil }
         if let expiresAt = cgmSensorExpiresAt {
-            return SensorRemainingTimeFormatter.format(until: expiresAt)
+            return Duration.seconds(expiresAt.timeIntervalSinceNow).formattedSpokenTimeSpan(.largestTwoUnits)
         }
         if let status = cgmStatus {
             return status.localizedMessage.replacingOccurrences(of: "\n", with: " ")

@@ -122,6 +122,8 @@ enum SettingItems {
                 "Swissalpine",
                 "Datafield Selection",
                 "Disable Watchface Data",
+                "Enable Watch Commands",
+                "Allow Bolus Commands",
                 "Data Choice 1",
                 "Data Choice 2",
                 "COB",
@@ -429,26 +431,33 @@ enum SettingItems {
                 "Dark Scheme",
                 "Light Scheme",
                 "Glucose Color Scheme",
+                "TIR Lower Threshold",
+                "Standard Lower Threshold",
+                "Extended Lower Threshold",
                 "Time in Range Type",
                 "Time in Tight Range (TITR)",
                 "Time in Normoglycemia (TING)",
                 "Require Adjustments Confirmation",
                 "Show CGM Status Around Bobble",
                 "CGM Status",
-                "Bobble"
+                "Bobble",
+                "Home Statistics Range"
             ],
             scrollTargetLabels: [
                 "Show Y-Axis Grid Lines": "Show X-Axis Grid Lines",
                 "Show COB-IOB Chart": "Show X-Axis Grid Lines",
                 "Show Glucose Peaks": "Show X-Axis Grid Lines",
                 "X-Axis Interval Step": "Show X-Axis Grid Lines",
-                "Time in Tight Range (TITR)": "Time in Range Type",
-                "Time in Normoglycemia (TING)": "Time in Range Type",
                 "High Threshold": "Low Threshold",
                 "Cone": "Forecast Display Type",
                 "Lines": "Forecast Display Type",
                 "Dark Mode": "Appearance",
                 "Light Mode": "Appearance",
+                "Standard Lower Threshold": "TIR Lower Threshold",
+                "Extended Lower Threshold": "TIR Lower Threshold",
+                "Time in Range Type": "TIR Lower Threshold",
+                "Time in Tight Range (TITR)": "TIR Lower Threshold",
+                "Time in Normoglycemia (TING)": "TIR Lower Threshold",
                 "Dark Scheme": "Appearance",
                 "Light Scheme": "Appearance",
                 "Carbs Required Threshold": "Show Carbs Required Badge",
@@ -523,7 +532,8 @@ enum SettingItems {
             view: .liveActivitySettings,
             searchContents: [
                 "Enable Live Activity",
-                "Lock Screen Widget Style"
+                "Lock Screen Widget Style",
+                "Widget Configuration"
             ],
             path: ["Notifications", "Live Activity"]
         ),
@@ -555,7 +565,8 @@ enum SettingItems {
             view: .nighscoutConfig,
             searchContents: [
                 "Allow Uploading to Nightscout",
-                "Upload Glucose"
+                "Upload Glucose",
+                "Upload CGM Sensor States"
             ],
             path: ["Services", "Nightscout", "Upload"]
         ),
