@@ -7,6 +7,10 @@ on:
         description: Disable automatic certificate revocation for this run
         type: boolean
         default: false
+      skip_testflight_upload:
+        description: Build and archive without uploading to TestFlight
+        type: boolean
+        default: false
   schedule:
     # Check for updates every Thursday
     #   Later logic builds if there are updates or if it is the 2nd Thursday of the month
@@ -319,6 +323,7 @@ jobs:
 
       # Upload to TestFlight
       - name: Fastlane upload to TestFlight
+        if: ${{ !inputs.skip_testflight_upload }}
         run: bundle exec fastlane release
         env:
           TEAMID: ${{ secrets.TEAMID }}
