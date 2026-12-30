@@ -2,6 +2,11 @@ name: 4. Build Tai
 run-name: Build Tai (${{ github.ref_name }})
 on:
   workflow_dispatch:
+    inputs:
+      disable_certificate_revocation:
+        description: Disable automatic certificate revocation for this run
+        type: boolean
+        default: true
   schedule:
     # Check for updates every Thursday
     #   Later logic builds if there are updates or if it is the 2nd Thursday of the month
@@ -232,7 +237,7 @@ jobs:
   build:
     name: Build
     needs: [check_status]
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64]
     permissions:
       contents: write
     outputs:
@@ -251,8 +256,13 @@ jobs:
         (vars.SCHEDULED_SYNC != 'false' && needs.check_status.outputs.NEW_COMMITS == 'true' )
     steps:
       - name: Select Xcode version
-        run: "sudo xcode-select --switch /Applications/Xcode_27.2.app/Contents/Developer"
-      
+        shell: bash
+        run: |
+          export DEVELOPER_DIR="$(xcode-select --print-path)"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          printf 'DEVELOPER_DIR=%s\n' "$DEVELOPER_DIR" >> "$GITHUB_ENV"
+
       - name: Checkout Repo for building
         uses: actions/checkout@v5
         with:
@@ -304,10 +314,37 @@ jobs:
           echo 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) DEV_BRANCH_WARNING_DISABLED' >> ConfigOverride.xcconfig
           echo "::warning::Development branch warning disabled for this build."
 
+      - name: Select Ruby and Bundler
+        shell: bash
+        run: |
+          ruby_bin=/opt/homebrew/opt/ruby@3.4/bin
+          if [[ ! -x "$ruby_bin/ruby" ]]; then
+            echo "::error::Install Homebrew ruby@3.4 on the Mac mini runner."
+            exit 1
+          fi
+          export PATH="$ruby_bin:$PATH"
+          ruby --version
+          gem --version
+          if ! gem list --installed bundler --version 4.0.12; then
+            gem install bundler --version 4.0.12 --no-document
+          fi
+          gem_bin="$(ruby -rrubygems -e 'print Gem.bindir')"
+          printf '%s\n' "$ruby_bin" "$gem_bin" >> "$GITHUB_PATH"
+
+      - name: Install Project Dependencies
+        shell: bash
+        run: |
+          # Use Homebrew Clang for native gems when installed on the runner.
+          clang_bin=/opt/homebrew/opt/llvm/bin
+          if [[ -x "$clang_bin/clang" ]]; then
+            export PATH="$clang_bin:$PATH"
+          fi
+          bundle _4.0.12_ install
+
       # Patch Fastlane Match to not print tables
       - name: Patch Match Tables
         run: |
-          TABLE_PRINTER_PATH=$(ruby -e 'puts Gem::Specification.find_by_name("fastlane").gem_dir')/match/lib/match/table_printer.rb
+          TABLE_PRINTER_PATH=$(bundle exec ruby -e 'puts Gem::Specification.find_by_name("fastlane").gem_dir')/match/lib/match/table_printer.rb
           if [ -f "$TABLE_PRINTER_PATH" ]; then
             sed -i "" "/puts(Terminal::Table.new(params))/d" "$TABLE_PRINTER_PATH"
           else
@@ -315,16 +352,8 @@ jobs:
             exit 1
           fi
 
-      # Install project dependencies
-      - name: Install Project Dependencies
-        run: bundle install
-
-      # Sync the GitHub runner clock with the Windows time server (workaround as suggested in https://github.com/actions/runner/issues/2996)
-      - name: Sync clock
-        run: sudo sntp -sS time.windows.com
-
       - name: Nuke certificates (FORCE_NUKE_CERTS)
-        if: vars.FORCE_NUKE_CERTS == 'true'
+        if: ${{ !inputs.disable_certificate_revocation && vars.FORCE_NUKE_CERTS == 'true' }}
         run: |
           echo "::warning::‼️ Nuking of certificates was forced because the repository variable FORCE_NUKE_CERTS is set to 'true'."
           bundle exec fastlane nuke_certs
@@ -336,14 +365,14 @@ jobs:
       # Build signed Trio IPA file
       - name: Fastlane Build & Archive
         id: build
-        continue-on-error: true
+        continue-on-error: ${{ !inputs.disable_certificate_revocation }}
         run: bundle exec fastlane build_trio
 
       # stage "match": run certs, nuke only if no valid certificate is left.
       # stage "compile": fix only an expired or missing certificate.
       - name: Check certificates after a failed build
         id: after_build
-        if: steps.build.outcome == 'failure'
+        if: ${{ !inputs.disable_certificate_revocation && steps.build.outcome == 'failure' }}
         env:
           ENABLE_NUKE_CERTS: ${{ vars.ENABLE_NUKE_CERTS }}
         run: |
@@ -402,7 +431,7 @@ jobs:
 
       - name: Build again after fixing certificates
         id: rebuild
-        if: steps.build.outcome == 'failure'
+        if: ${{ !inputs.disable_certificate_revocation && steps.build.outcome == 'failure' }}
         run: bundle exec fastlane build_trio
 
       # Upload to TestFlight
